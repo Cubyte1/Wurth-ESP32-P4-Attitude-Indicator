@@ -13,6 +13,34 @@ Engineering reference for the Guition JC4880P443C integrated touchscreen and Wü
 - Additional timer, pressure, environmental, battery and trim pages; hardware availability varies.
 
 ## Quick start
+## Sensor FeatherWing Hardware
+
+<p align="center">
+  <a href="https://www.we-online.com/en/components/products/SENSOR_FEATHERWING_SENS">
+    <img src="https://raw.githubusercontent.com/WurthElektronik/FeatherWings/main/SensorFeatherWing/docs/assets/SensorFeatherWing.png" width="450" alt="Würth Elektronik Sensor FeatherWing">
+  </a>
+</p>
+
+**Würth Elektronik Sensor FeatherWing – 2501000201291**
+
+The Sensor FeatherWing combines four sensors connected via a shared I²C interface.
+
+| Sensor | Function |
+|---|---|
+| WSEN-ITDS | 3-axis accelerometer |
+| WSEN-PADS | Absolute pressure |
+| WSEN-TIDS | Temperature |
+| WSEN-HIDS | Humidity and temperature |
+
+This project uses the WSEN-ITDS accelerometer for its accelerometer-only attitude indication mode.
+
+### Additional resources
+
+- [Official product page](https://www.we-online.com/en/components/products/SENSOR_FEATHERWING_SENS)
+- [Würth FeatherWing hardware and software examples](https://github.com/WurthElektronik/FeatherWings)
+
+*Image source: Würth Elektronik official GitHub repository.*
+
 1. Install VS Code and PlatformIO IDE (or PlatformIO Core).
 2. Open this folder containing `platformio.ini`.
 3. Review [hardware connections](docs/hardware.md) before powering the board.
