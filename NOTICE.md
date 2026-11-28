@@ -1,0 +1,3 @@
+# Licensing and attribution
+
+Original application licensing was not established in the supplied archive. Obtain the owner's and employer's approval and choose an explicit licence before public distribution. No blanket licence is asserted over the bundled code. LVGL includes its own `lib/lvgl/LICENCE.txt`; Espressif driver files contain Apache-2.0 SPDX notices; LiquidCrystal contains upstream metadata and source notices. Preserve all upstream notices and verify redistribution obligations, including any missing licence texts, before publishing. Würth Elektronik and Guition names identify hardware, not endorsement.
