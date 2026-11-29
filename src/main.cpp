@@ -43,6 +43,7 @@ enum ScreenMode {
   SCREEN_CALIBRATION,
   SCREEN_TIMERS,
   SCREEN_PRESSURE,
+  SCREEN_DIFF_PRESSURE,
   SCREEN_ENV,
   SCREEN_BATTERY,
   SCREEN_TRIM
@@ -159,12 +160,14 @@ static const uint8_t ITDS_ADDRS[] = {0x18, 0x19};
 static const uint8_t TIDS_ADDRS[] = {0x3F, 0x38};
 static const uint8_t HIDS_ADDRS[] = {0x5F};
 static const uint8_t PADS_ADDRS[] = {0x5C, 0x5D};
+static const uint8_t PDUS_ADDRS[] = {0x78};
 static const uint8_t ISDS_ADDRS[] = {WSEN_ISDS_ADDR_PRIMARY, WSEN_ISDS_ADDR_SECONDARY};
 
 static BootSensorStatus bootSensors[] = {
   {"WSEN-ISDS attitude IMU", ISDS_ADDRS, 2, 0x0F, 0x6A, false, 0, 0},
   {"WSEN-ITDS accel FeatherWing", ITDS_ADDRS, 2, 0x0F, 0x44, false, 0, 0},
   {"WSEN-PADS pressure", PADS_ADDRS, 2, 0x0F, 0xB3, false, 0, 0},
+  {"WSEN-PDUS differential", PDUS_ADDRS, 1, 0xFF, 0x00, false, 0, 0},
   {"WSEN-TIDS temperature", TIDS_ADDRS, 2, 0x01, 0xA0, false, 0, 0},
   {"WSEN-HIDS humidity", HIDS_ADDRS, 1, 0x0F, 0xBC, false, 0, 0},
 };
@@ -266,6 +269,66 @@ private:
     writeReg(PADS_CTRL_1_REG, 0x1E);
     // CTRL_2: LOW_NOISE=1 and IF_ADD_INC=1.
     writeReg(PADS_CTRL_2_REG, 0x12);
+  }
+};
+
+// WSEN-PDUS 2513130810101/102, calibrated bidirectional -1 kPa to +1 kPa sensor.
+// It is a separate two-port differential sensor; it is not derived from WSEN-PADS.
+static constexpr uint8_t PDUS_ADDRESS = 0x78;
+static constexpr int32_t PDUS_OUT_MIN = 3277;
+static constexpr float PDUS_SENSITIVITY_KPA = 7.63e-5f;
+static constexpr float PDUS_MIN_KPA = -1.0f;
+
+class PdusDifferentialSensor {
+public:
+  bool begin(i2c_master_bus_handle_t bus) {
+    _bus = bus;
+    _ok = false;
+    _addr = 0;
+    if (_bus == nullptr) return false;
+    _ok = tryAddress(PDUS_ADDRESS);
+    return _ok;
+  }
+
+  bool read(float &pressurePa) {
+    if (!_ok || !_dev) return false;
+    // PDUS is a read-only slave-transmitter: no register address is sent.
+    // Bytes are pressure MSB/LSB followed by temperature MSB/LSB.
+    uint8_t data[4] = {0};
+    if (i2c_master_receive(_dev, data, sizeof(data), 60) != ESP_OK) return false;
+    const uint16_t raw = ((uint16_t)data[0] << 8) | data[1];
+    pressurePa = (((float)raw - PDUS_OUT_MIN) * PDUS_SENSITIVITY_KPA + PDUS_MIN_KPA) * 1000.0f;
+    return pressurePa > -1300.0f && pressurePa < 1300.0f;
+  }
+
+  uint8_t address() const { return _addr; }
+
+private:
+  i2c_master_bus_handle_t _bus = nullptr;
+  i2c_master_dev_handle_t _dev = nullptr;
+  uint8_t _addr = 0;
+  bool _ok = false;
+
+  bool tryAddress(uint8_t addr) {
+    if (_dev) {
+      i2c_master_bus_rm_device(_dev);
+      _dev = nullptr;
+    }
+    i2c_device_config_t cfg = {};
+    cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    cfg.device_address = addr;
+    cfg.scl_speed_hz = 100000;
+    if (i2c_master_bus_add_device(_bus, &cfg, &_dev) != ESP_OK) return false;
+    float testPa = 0.0f;
+    _ok = true;
+    if (!read(testPa)) {
+      _ok = false;
+      i2c_master_bus_rm_device(_dev);
+      _dev = nullptr;
+      return false;
+    }
+    _addr = addr;
+    return true;
   }
 };
 
@@ -470,6 +533,7 @@ private:
 
 static WsenEnvSensors envSensors;
 static PadsPressureSensor padsSensor;
+static PdusDifferentialSensor pdusSensor;
 static TaskHandle_t pressureTaskHandle = nullptr;
 static SemaphoreHandle_t pressureMutex = nullptr;
 
@@ -505,6 +569,17 @@ static Preferences pressurePrefs;
 static bool pressureDirty = false;
 static uint32_t lastPressureSaveMs = 0;
 
+struct DifferentialPressureState {
+  float pressurePa = 0.0f;
+  float tarePa = 0.0f;
+  bool sensorOk = false;
+  uint8_t sensorAddr = 0;
+  uint32_t lastReadMs = 0;
+};
+static DifferentialPressureState differentialState;
+static SemaphoreHandle_t differentialMutex = nullptr;
+static TaskHandle_t differentialTaskHandle = nullptr;
+
 struct EnvState {
   float temperatureC = 20.0f;
   float humidityPct = 0.0f;
@@ -538,6 +613,7 @@ static const char *screenName(ScreenMode m) {
     case SCREEN_CALIBRATION: return "CAL";
     case SCREEN_TIMERS: return "TIMERS";
     case SCREEN_PRESSURE: return "PRESSURE";
+    case SCREEN_DIFF_PRESSURE: return "DIFF PRESS";
     case SCREEN_ENV: return "TEMP/HUM";
     case SCREEN_BATTERY: return "BATTERY";
     case SCREEN_TRIM: return "TRIM";
@@ -680,9 +756,12 @@ static void drawBootSensorRow(int y, const BootSensorStatus &s) {
   uint16_t color = s.detected ? GREEN : RED;
   char line[128];
   if (s.detected) {
-    snprintf(line, sizeof(line), "%s  FOUND 0x%02X WHO 0x%02X", s.label, s.detectedAddr, s.detectedWho);
+    if (s.expectedWho == 0) snprintf(line, sizeof(line), "%s  FOUND 0x%02X", s.label, s.detectedAddr);
+    else snprintf(line, sizeof(line), "%s  FOUND 0x%02X WHO 0x%02X", s.label, s.detectedAddr, s.detectedWho);
+  } else if (s.addressCount == 1) {
+    snprintf(line, sizeof(line), "%s  SEARCHING 0x%02X", s.label, s.addresses[0]);
   } else {
-    snprintf(line, sizeof(line), "%s  SEARCHING", s.label);
+    snprintf(line, sizeof(line), "%s  SEARCHING 0x%02X/0x%02X", s.label, s.addresses[0], s.addresses[1]);
   }
   drawCenteredText(y, line, color, &lv_font_montserrat_20);
 }
@@ -692,7 +771,8 @@ static bool idfReadWho(uint8_t addr, uint8_t reg, uint8_t &who) {
   if (bus == nullptr) return false;
   who = 0;
 
-  if (i2c_master_probe(bus, addr, SENSOR_PROBE_TIMEOUT_MS) != ESP_OK) return false;
+  // PDUS only acknowledges read transactions, so a conventional write-direction probe fails.
+  if (reg != 0xFF && i2c_master_probe(bus, addr, SENSOR_PROBE_TIMEOUT_MS) != ESP_OK) return false;
 
   i2c_device_config_t dev_cfg = {};
   dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
@@ -701,7 +781,12 @@ static bool idfReadWho(uint8_t addr, uint8_t reg, uint8_t &who) {
 
   i2c_master_dev_handle_t dev = nullptr;
   if (i2c_master_bus_add_device(bus, &dev_cfg, &dev) != ESP_OK) return false;
-  esp_err_t err = i2c_master_transmit_receive(dev, &reg, 1, &who, 1, SENSOR_PROBE_TIMEOUT_MS);
+  uint8_t data[4] = {0};
+  // 0xFF is the boot-scan sentinel for PDUS, which is read-only and has no register phase.
+  esp_err_t err = (reg == 0xFF)
+      ? i2c_master_receive(dev, data, sizeof(data), SENSOR_PROBE_TIMEOUT_MS)
+      : i2c_master_transmit_receive(dev, &reg, 1, data, 1, SENSOR_PROBE_TIMEOUT_MS);
+  who = data[0];
   i2c_master_bus_rm_device(dev);
   return err == ESP_OK;
 }
@@ -711,11 +796,12 @@ static bool tryDetectBootSensor(BootSensorStatus &s) {
   for (uint8_t i = 0; i < s.addressCount; ++i) {
     uint8_t who = 0;
     if (!idfReadWho(s.addresses[i], s.whoReg, who)) continue;
-    if (who == s.expectedWho || (s.expectedWho == 0x6A && who != 0x00 && who != 0xFF)) {
+    if (s.expectedWho == 0 || who == s.expectedWho || (s.expectedWho == 0x6A && who != 0x00 && who != 0xFF)) {
       s.detected = true;
       s.detectedAddr = s.addresses[i];
       s.detectedWho = who;
-      Serial.printf("Boot I2C: %s found at 0x%02X WHO=0x%02X\n", s.label, s.detectedAddr, s.detectedWho);
+      if (s.expectedWho == 0) Serial.printf("Boot I2C: %s found at 0x%02X\n", s.label, s.detectedAddr);
+      else Serial.printf("Boot I2C: %s found at 0x%02X WHO=0x%02X\n", s.label, s.detectedAddr, s.detectedWho);
       return true;
     }
     Serial.printf("Boot I2C: 0x%02X responded WHO=0x%02X but not %s\n", s.addresses[i], who, s.label);
@@ -843,6 +929,49 @@ static void startPressureSensorTask() {
     xSemaphoreGive(pressureMutex);
   }
   xTaskCreatePinnedToCore(pressureSensorTask, "pads_pressure", 4096, nullptr, 1, &pressureTaskHandle, 0);
+}
+
+static bool copyDifferentialSnapshot(DifferentialPressureState &out, uint32_t waitMs = 10) {
+  if (differentialMutex && xSemaphoreTake(differentialMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE) {
+    out = differentialState;
+    xSemaphoreGive(differentialMutex);
+    return true;
+  }
+  out = differentialState;
+  return false;
+}
+
+static void differentialSensorTask(void *) {
+  bool started = pdusSensor.begin(shared_i2c_get());
+  uint32_t lastProbeMs = millis();
+  TickType_t lastWake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(100));
+    if (!started && millis() - lastProbeMs >= 5000) {
+      lastProbeMs = millis();
+      started = pdusSensor.begin(shared_i2c_get());
+    }
+
+    float pressurePa = 0.0f;
+    bool ok = started && pdusSensor.read(pressurePa);
+    if (differentialMutex && xSemaphoreTake(differentialMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      differentialState.sensorOk = ok;
+      if (ok) {
+        differentialState.pressurePa = pressurePa;
+        differentialState.sensorAddr = pdusSensor.address();
+        differentialState.lastReadMs = millis();
+      } else {
+        differentialState.sensorAddr = 0;
+        started = false;
+      }
+      xSemaphoreGive(differentialMutex);
+    }
+  }
+}
+
+static void startDifferentialSensorTask() {
+  differentialMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(differentialSensorTask, "pdus_diff", 4096, nullptr, 1, &differentialTaskHandle, 0);
 }
 
 static bool copyEnvSnapshot(EnvState &out, uint32_t waitMs = 10) {
@@ -1129,6 +1258,58 @@ static float pressureAltitudeFt(float pressureHpa, float referenceHpa) {
   return 145366.45f * (1.0f - powf(pressureHpa / referenceHpa, 0.190284f));
 }
 
+static void setDifferentialZeroFromCurrent() {
+  if (differentialMutex && xSemaphoreTake(differentialMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    differentialState.tarePa = differentialState.pressurePa;
+    xSemaphoreGive(differentialMutex);
+  }
+}
+
+static void renderDifferentialPressureScreen() {
+  DifferentialPressureState ds;
+  copyDifferentialSnapshot(ds, 10);
+  const float deltaPa = ds.pressurePa - ds.tarePa;
+  const float deltaKpa = deltaPa / 1000.0f;
+
+  fillCanvas(BLACK);
+  drawCenteredText(24, "DIFFERENTIAL PRESSURE", YELLOW, &lv_font_montserrat_24);
+
+  char line[96];
+  if (ds.sensorOk) {
+    snprintf(line, sizeof(line), "WSEN-PDUS +/-1 kPa  I2C 0x%02X", ds.sensorAddr);
+  } else {
+    snprintf(line, sizeof(line), "WSEN-PDUS NOT DETECTED (0x78)");
+  }
+  drawCenteredText(72, line, ds.sensorOk ? GREEN : RED, &lv_font_montserrat_16);
+
+  lv_draw_rect_dsc_t box;
+  lv_draw_rect_dsc_init(&box);
+  box.bg_color = c565(DARK);
+  box.bg_opa = LV_OPA_90;
+  box.border_color = c565(CYAN);
+  box.border_width = 3;
+  box.radius = 18;
+  lv_canvas_draw_rect(canvas, 24, 126, LCD_H_RES - 48, 400, &box);
+
+  drawCenteredText(158, "PRESSURE DIFFERENCE", WHITE, &lv_font_montserrat_22);
+  snprintf(line, sizeof(line), "%+.1f Pa", deltaPa);
+  drawCenteredText(226, line, ds.sensorOk ? GREEN : RED, &lv_font_montserrat_48);
+  snprintf(line, sizeof(line), "%+.4f kPa", deltaKpa);
+  drawCenteredText(304, line, CYAN, &lv_font_montserrat_24);
+  snprintf(line, sizeof(line), "Tare       %+.1f Pa", ds.tarePa);
+  drawCenteredText(378, line, WHITE, &lv_font_montserrat_20);
+  snprintf(line, sizeof(line), "Raw PDUS   %+.1f Pa", ds.pressurePa);
+  drawCenteredText(416, line, WHITE, &lv_font_montserrat_20);
+  drawButton(60, 464, LCD_H_RES - 120, 62, "ZERO AT CURRENT PRESSURE", CYAN, DARK);
+
+  drawCenteredText(570, "1 kPa range: +/-1000 Pa", YELLOW, &lv_font_montserrat_16);
+  drawCenteredText(606, "QFE/QNH absolute pressure remains unchanged", WHITE, &lv_font_montserrat_16);
+  drawButton(20, LCD_V_RES - 72, 198, 54, "< Previous", CYAN, DARK);
+  drawButton(LCD_H_RES - 218, LCD_V_RES - 72, 198, 54, "Next >", CYAN, DARK);
+  lv_obj_invalidate(canvas);
+  lv_label_set_text(statusLabel, "Differential pressure screen");
+}
+
 static void renderPressureScreen() {
   PressureState ps;
   copyPressureSnapshot(ps, 10);
@@ -1182,7 +1363,8 @@ static void renderPressureScreen() {
   drawButton(356, 550, 82, 50, "+.1", WHITE, DARK);
   drawButton(48, 608, 390, 50, "USE QNH", GREEN, DARK);
 
-  drawText(48, 670, ps.useQnh ? "ACTIVE MODE: QNH" : "ACTIVE MODE: QFE", ps.useQnh ? GREEN : CYAN, &lv_font_montserrat_22);
+  drawText(32, 676, ps.useQnh ? "ACTIVE: QNH" : "ACTIVE: QFE", ps.useQnh ? GREEN : CYAN, &lv_font_montserrat_20);
+  drawButton(280, 666, 158, 48, "DIFF", CYAN, DARK);
   drawButton(20, LCD_V_RES - 72, 198, 54, "< Previous", CYAN, DARK);
   drawButton(LCD_H_RES - 218, LCD_V_RES - 72, 198, 54, "Next >", CYAN, DARK);
   lv_obj_invalidate(canvas);
@@ -1650,6 +1832,7 @@ static void renderCurrentScreen() {
     case SCREEN_CALIBRATION: renderCalibrationScreen(); break;
     case SCREEN_TIMERS: renderTimersScreen(); break;
     case SCREEN_PRESSURE: renderPressureScreen(); break;
+    case SCREEN_DIFF_PRESSURE: renderDifferentialPressureScreen(); break;
     case SCREEN_ENV: renderEnvScreen(); break;
     case SCREEN_BATTERY: renderBatteryScreen(); break;
     case SCREEN_TRIM: renderTrimScreen(); break;
@@ -1661,7 +1844,8 @@ static void gotoNextScreen() {
   switch (screenMode) {
     case SCREEN_CALIBRATION: screenMode = SCREEN_TIMERS; break;
     case SCREEN_TIMERS: screenMode = SCREEN_PRESSURE; break;
-    case SCREEN_PRESSURE: screenMode = SCREEN_ENV; break;
+    case SCREEN_PRESSURE: screenMode = SCREEN_DIFF_PRESSURE; break;
+    case SCREEN_DIFF_PRESSURE: screenMode = SCREEN_ENV; break;
     case SCREEN_ENV: screenMode = SCREEN_BATTERY; break;
     case SCREEN_BATTERY: screenMode = SCREEN_TRIM; break;
     case SCREEN_TRIM: screenMode = SCREEN_ATTITUDE; break;
@@ -1675,7 +1859,8 @@ static void gotoPrevScreen() {
   switch (screenMode) {
     case SCREEN_TIMERS: screenMode = SCREEN_CALIBRATION; break;
     case SCREEN_PRESSURE: screenMode = SCREEN_TIMERS; break;
-    case SCREEN_ENV: screenMode = SCREEN_PRESSURE; break;
+    case SCREEN_DIFF_PRESSURE: screenMode = SCREEN_PRESSURE; break;
+    case SCREEN_ENV: screenMode = SCREEN_DIFF_PRESSURE; break;
     case SCREEN_BATTERY: screenMode = SCREEN_ENV; break;
     case SCREEN_TRIM: screenMode = SCREEN_BATTERY; break;
     default: screenMode = SCREEN_ATTITUDE; break;
@@ -1694,6 +1879,7 @@ static void handleInputs() {
     if (c == 'r' || c == 'R') { attitude.clearCalibration(); statusText = "Calibration erased"; }
     if (c == 'n' || c == 'N') { screenMode = (screenMode == SCREEN_TIMERS) ? SCREEN_ATTITUDE : SCREEN_TIMERS; }
     if (c == 'p' || c == 'P') { screenMode = (screenMode == SCREEN_PRESSURE) ? SCREEN_ATTITUDE : SCREEN_PRESSURE; }
+    if (c == 'd' || c == 'D') { screenMode = (screenMode == SCREEN_DIFF_PRESSURE) ? SCREEN_ATTITUDE : SCREEN_DIFF_PRESSURE; }
     if (c == 'e' || c == 'E') { screenMode = (screenMode == SCREEN_ENV) ? SCREEN_ATTITUDE : SCREEN_ENV; }
     if (c == 'a' || c == 'A') { screenMode = (screenMode == SCREEN_BATTERY) ? SCREEN_ATTITUDE : SCREEN_BATTERY; }
     if (c == 'b' || c == 'B') { screenMode = (screenMode == SCREEN_BATTERY) ? SCREEN_ATTITUDE : SCREEN_BATTERY; }
@@ -1803,6 +1989,18 @@ static void handleInputs() {
         renderPressureScreen();
       } else if (y >= 608 && y <= 658) {
         if (x >= 48 && x <= 438) { acceptQnhSetting(); renderPressureScreen(); }
+      } else if (y >= 666 && y <= 714 && x >= 280 && x <= 438) {
+        screenMode = SCREEN_DIFF_PRESSURE;
+        navButtonsArmed = false;
+        renderDifferentialPressureScreen();
+      } else if (navButtonsArmed && y >= LCD_V_RES - 72 && y <= LCD_V_RES - 18) {
+        if (x <= 218) gotoPrevScreen();
+        else if (x >= LCD_H_RES - 218) gotoNextScreen();
+      }
+    } else if (screenMode == SCREEN_DIFF_PRESSURE && tap) {
+      if (y >= 464 && y <= 526 && x >= 60 && x <= (LCD_H_RES - 60)) {
+        setDifferentialZeroFromCurrent();
+        renderDifferentialPressureScreen();
       } else if (navButtonsArmed && y >= LCD_V_RES - 72 && y <= LCD_V_RES - 18) {
         if (x <= 218) gotoPrevScreen();
         else if (x >= LCD_H_RES - 218) gotoNextScreen();
@@ -1912,6 +2110,7 @@ void setup() {
   Serial.printf("WSEN-ISDS: %s addr=0x%02X who=0x%02X\n", imuOk ? "OK" : "FAIL", imu.address(), imu.whoAmI());
 
   startPressureSensorTask();
+  startDifferentialSensorTask();
   startEnvSensorTask();
   startAnalogTask();
 
@@ -1952,6 +2151,8 @@ void loop() {
       renderTimersScreen();
     } else if (screenMode == SCREEN_PRESSURE) {
       renderPressureScreen();
+    } else if (screenMode == SCREEN_DIFF_PRESSURE) {
+      renderDifferentialPressureScreen();
     } else if (screenMode == SCREEN_ENV) {
       renderEnvScreen();
     } else if (screenMode == SCREEN_BATTERY) {
